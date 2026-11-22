@@ -76,7 +76,7 @@ func (s *Store) ListEnabledWatchedRoots(ctx context.Context) ([]WatchedRoot, err
 }
 
 func (s *Store) queryWatchedRoots(ctx context.Context, query string) ([]WatchedRoot, error) {
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.rdb.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("query watched_roots: %w", err)
 	}

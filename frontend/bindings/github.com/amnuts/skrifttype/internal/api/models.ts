@@ -143,6 +143,15 @@ export interface RangeDTO {
 }
 
 /**
+ * RestoreStatusDTO reports the launch restore, in font files.
+ */
+export interface RestoreStatusDTO {
+    "running": boolean;
+    "done": number;
+    "total": number;
+}
+
+/**
  * ScanReportDTO summarises a rescan.
  */
 export interface ScanReportDTO {
@@ -151,6 +160,12 @@ export interface ScanReportDTO {
     "errored": number;
     "missing": number;
     "error"?: string;
+
+    /**
+     * Changed is false when the rescan found nothing new, so the UI can
+     * skip reloading.
+     */
+    "changed": boolean;
 }
 
 /**

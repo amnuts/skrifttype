@@ -14,6 +14,10 @@ func (s *stubGDI) RemoveFontResource(path string) error {
 	return ErrUnsupportedPlatform
 }
 
+func (s *stubGDI) IsLoaded(path string) (bool, error) {
+	return false, ErrUnsupportedPlatform
+}
+
 func (s *stubGDI) BroadcastFontChange() error {
 	return ErrUnsupportedPlatform
 }

@@ -1,7 +1,7 @@
 import type {
   FontRecord, FontQuery, ActivationState, ActivationDiff, Collection, NewCollection,
   OpenTypeFeature, Range, ReportRequest, ReportData, Settings, WatchedDir, LibraryEventHandlers,
-  InstallResult, ConvertResult, ActivationProgress,
+  InstallResult, ConvertResult, ActivationProgress, RestoreStatus,
 } from './types';
 
 export interface DataSource {
@@ -18,6 +18,13 @@ export interface DataSource {
 
   /** Subscribe to progress of bulk activation; returns an unsubscribe function. */
   onActivationProgress(handler: (p: ActivationProgress) => void): () => void;
+  /**
+   * Subscribe to the background restore of active fonts that runs after
+   * startup; returns an unsubscribe function. Events sent before the
+   * subscription are lost, so pair it with restoreStatus().
+   */
+  onActivationRestore(handler: (s: RestoreStatus) => void): () => void;
+  restoreStatus(): Promise<RestoreStatus>;
   getActiveSet(): Promise<ActivationState>;
   activateManual(id: number): Promise<ActivationDiff>;
   deactivateManual(id: number): Promise<ActivationDiff>;

@@ -70,9 +70,14 @@ type FontDTO struct {
 }
 
 type family struct {
-	dto    FontDTO
-	faces  []int64
-	ranges []store.CodepointRange
+	dto   FontDTO
+	faces []int64
+
+	// ranges is the merged cmap coverage, loaded on first use: the
+	// codepoint data is far larger than the rest of the catalogue.
+	rangesOnce sync.Once
+	ranges     []store.CodepointRange
+	rangesErr  error
 }
 
 // catalogIndex is an immutable snapshot of the grouped catalogue.
@@ -82,37 +87,116 @@ type catalogIndex struct {
 	faceFam  map[int64]int64 // face ID -> family ID
 }
 
-// Catalog caches the grouped catalogue and rebuilds it lazily after
-// Invalidate. Safe for concurrent use.
+// Catalog caches the grouped catalogue. Safe for concurrent use.
+//
+// Readers never wait on a rebuild once a first index exists unless it
+// has been invalidated; Rebuild swaps a fresh index in without blocking
+// readers of the old one.
 type Catalog struct {
 	store *store.Store
 
-	mu  sync.Mutex
-	idx *catalogIndex
+	buildMu sync.Mutex // one build at a time
+
+	mu       sync.Mutex
+	idx      *catalogIndex
+	gen      uint64 // bumped by Invalidate
+	builtGen uint64 // gen the current idx was built from
 }
 
 // NewCatalog constructs an empty (dirty) catalogue.
-func NewCatalog(st *store.Store) *Catalog { return &Catalog{store: st} }
+func NewCatalog(st *store.Store) *Catalog { return &Catalog{store: st, gen: 1} }
 
-// Invalidate drops the cached index; the next read rebuilds it.
+// Invalidate marks the cached index stale; the next read (or Rebuild)
+// builds a fresh one.
 func (c *Catalog) Invalidate() {
 	c.mu.Lock()
-	c.idx = nil
+	c.gen++
 	c.mu.Unlock()
+}
+
+// Rebuild builds a fresh index if the current one is stale. Call it from
+// background work at startup so the first UI read finds it ready.
+func (c *Catalog) Rebuild(ctx context.Context) error {
+	_, err := c.rebuild(ctx)
+	return err
+}
+
+// Refresh builds a fresh index from the store and swaps it in, while
+// readers keep using the current one (stale-while-revalidate). Use it
+// from background work that changed the store, such as a rescan, before
+// telling the UI to reload. An Invalidate that lands during the build
+// still takes effect: the new index is then marked stale too.
+func (c *Catalog) Refresh(ctx context.Context) error {
+	c.buildMu.Lock()
+	defer c.buildMu.Unlock()
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+	idx, err := buildIndex(ctx, c.store)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.idx = idx
+	c.builtGen = gen
+	if c.gen == gen {
+		// Nobody invalidated meanwhile: the index reflects the store
+		// as of now. Bump past any reader's view of the old one.
+		c.gen++
+		c.builtGen = c.gen
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 func (c *Catalog) index(ctx context.Context) (*catalogIndex, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.idx != nil {
-		return c.idx, nil
+	if c.idx != nil && c.builtGen == c.gen {
+		idx := c.idx
+		c.mu.Unlock()
+		return idx, nil
 	}
+	c.mu.Unlock()
+	return c.rebuild(ctx)
+}
+
+func (c *Catalog) rebuild(ctx context.Context) (*catalogIndex, error) {
+	c.buildMu.Lock()
+	defer c.buildMu.Unlock()
+	c.mu.Lock()
+	gen := c.gen
+	if c.idx != nil && c.builtGen == gen {
+		idx := c.idx
+		c.mu.Unlock()
+		return idx, nil // built by whoever held buildMu before us
+	}
+	c.mu.Unlock()
+
 	idx, err := buildIndex(ctx, c.store)
 	if err != nil {
 		return nil, err
 	}
-	c.idx = idx
+	c.mu.Lock()
+	c.idx, c.builtGen = idx, gen
+	c.mu.Unlock()
 	return idx, nil
+}
+
+// rangesOf returns the family's merged codepoint coverage.
+func (c *Catalog) rangesOf(ctx context.Context, fam *family) ([]store.CodepointRange, error) {
+	fam.rangesOnce.Do(func() {
+		byFace, err := c.store.ListCodepoints(ctx, fam.faces)
+		if err != nil {
+			fam.rangesErr = err
+			return
+		}
+		var all []store.CodepointRange
+		for _, face := range fam.faces {
+			all = append(all, byFace[face]...)
+		}
+		fam.ranges = mergeRanges(all)
+	})
+	return fam.ranges, fam.rangesErr
 }
 
 // FacesOf returns the face IDs in the given families.
@@ -161,7 +245,7 @@ func (idx *catalogIndex) familiesOf(faceIDs []int64) []int64 {
 }
 
 func buildIndex(ctx context.Context, st *store.Store) (*catalogIndex, error) {
-	fonts, err := st.ListFonts(ctx, store.FontFilter{})
+	fonts, err := st.ListCatalogFonts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +346,6 @@ func buildFamily(name string, faces []store.Font) *family {
 	classCount := map[string]int{}
 	allErrored := true
 	var firstErr string
-	var ranges []store.CodepointRange
 	for _, f := range faces {
 		if dto.ID == 0 || f.ID < dto.ID {
 			dto.ID = f.ID
@@ -289,7 +372,6 @@ func buildFamily(name string, faces []store.Font) *family {
 		} else if firstErr == "" {
 			firstErr = f.ParseError
 		}
-		ranges = append(ranges, f.UnicodeCodepoints...)
 	}
 	dto.StyleCount = len(dto.Styles)
 	dto.CSSFamily = fmt.Sprintf("skrift-%d", dto.ID)
@@ -300,7 +382,6 @@ func buildFamily(name string, faces []store.Font) *family {
 		dto.Classification = &c
 	}
 	fam.dto = dto
-	fam.ranges = mergeRanges(ranges)
 	return fam
 }
 

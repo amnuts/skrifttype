@@ -56,7 +56,7 @@ func (s *Store) RenameCollection(ctx context.Context, id int64, newName string) 
 
 // GetCollection fetches one collection by ID.
 func (s *Store) GetCollection(ctx context.Context, id int64) (Collection, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.rdb.QueryRowContext(ctx,
 		`SELECT id, name, color, sort_order, created_at, active FROM collections WHERE id = ?`, id,
 	)
 	return scanCollection(row)
@@ -64,7 +64,7 @@ func (s *Store) GetCollection(ctx context.Context, id int64) (Collection, error)
 
 // ListCollections returns all collections ordered by sort_order then ID.
 func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT id, name, color, sort_order, created_at, active FROM collections ORDER BY sort_order, id`,
 	)
 	if err != nil {
@@ -112,7 +112,7 @@ func (s *Store) RemoveFontFromCollection(ctx context.Context, collectionID, font
 // in ascending font-id order. Callers fetch full font rows via
 // GetFontByID as needed.
 func (s *Store) ListFontsInCollection(ctx context.Context, collectionID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT font_id FROM collection_members WHERE collection_id = ? ORDER BY font_id`,
 		collectionID,
 	)
@@ -133,7 +133,7 @@ func (s *Store) ListFontsInCollection(ctx context.Context, collectionID int64) (
 
 // ListCollectionsForFont returns collection IDs that contain this font.
 func (s *Store) ListCollectionsForFont(ctx context.Context, fontID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT collection_id FROM collection_members WHERE font_id = ? ORDER BY collection_id`,
 		fontID,
 	)

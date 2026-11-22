@@ -3,7 +3,7 @@ import type { DataSource } from './data-source';
 import type {
   FontRecord, FontQuery, ActivationState, ActivationDiff, Collection, NewCollection,
   OpenTypeFeature, Range, ReportRequest, ReportData, Settings, WatchedDir, LibraryEventHandlers,
-  Classification, FontSourceKind, InstallResult, ConvertResult, ActivationProgress,
+  Classification, FontSourceKind, InstallResult, ConvertResult, ActivationProgress, RestoreStatus,
 } from './types';
 import { featuresOf } from './feature-names';
 import {
@@ -62,6 +62,9 @@ function toDiff(d: ActivationDiffDTO): ActivationDiff {
   return out;
 }
 
+const toRestore = (s: Partial<RestoreStatus> | null | undefined): RestoreStatus =>
+  ({ running: !!s?.running, done: s?.done ?? 0, total: s?.total ?? 0 });
+
 const SETTINGS_KEYS = { theme: 'theme', defaultSampleText: 'default_sample_text', previewSize: 'preview_size' } as const;
 
 // WailsDataSource talks to the Go services bound by main.go. Every method
@@ -92,6 +95,12 @@ export class WailsDataSource implements DataSource {
   // ---- activation ----
   onActivationProgress(handler: (p: ActivationProgress) => void): () => void {
     return Events.On('activation:progress', (e) => handler(e.data));
+  }
+  onActivationRestore(handler: (s: RestoreStatus) => void): () => void {
+    return Events.On('activation:restore', (e) => handler(toRestore(e.data)));
+  }
+  async restoreStatus(): Promise<RestoreStatus> {
+    return toRestore(await ActivationService.RestoreStatus());
   }
   async getActiveSet(): Promise<ActivationState> {
     const raw = (await ActivationService.GetActiveSet()) ?? {};

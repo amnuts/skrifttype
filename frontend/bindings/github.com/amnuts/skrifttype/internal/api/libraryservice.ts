@@ -46,7 +46,8 @@ export function ListFonts(q: $models.FontQueryDTO): $CancellablePromise<$models.
  * Rescan queues a rescan of every enabled folder and the system fonts
  * and returns immediately. Requests made while a scan is running are
  * coalesced into one follow-up scan. Progress arrives as
- * library:scanning / library:changed events.
+ * library:scanning / library:changed events. The catalogue and loaded
+ * fonts are refreshed afterwards even if the scan finds nothing new.
  */
 export function Rescan(): $CancellablePromise<void> {
     return $Call.ByID(3059355341);

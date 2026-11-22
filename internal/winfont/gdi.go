@@ -38,6 +38,12 @@ type GDI interface {
 	// reaches zero AND the next BroadcastFontChange fires.
 	RemoveFontResource(path string) error
 
+	// IsLoaded reports whether the file is in the session's public font
+	// table (loaded by any process, this one included). It changes
+	// nothing and is cheap (~0.2 ms), unlike a load or unload, which
+	// Windows throttles to ~200 ms each when they come back to back.
+	IsLoaded(path string) (bool, error)
+
 	// BroadcastFontChange posts WM_FONTCHANGE to HWND_BROADCAST so
 	// running applications re-enumerate their font lists. Implementations
 	// MUST use PostMessage (fire-and-forget), not SendMessage.

@@ -48,7 +48,7 @@ func serveFontFile(w http.ResponseWriter, r *http.Request, st *store.Store, idSt
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	f, err := st.GetFontByID(ctx, id)
+	f, err := st.GetFontFile(ctx, id)
 	if err != nil {
 		http.NotFound(w, r)
 		return

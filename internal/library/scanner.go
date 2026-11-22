@@ -87,7 +87,7 @@ func (sc *Scanner) Scan(ctx context.Context, root store.WatchedRoot) (ScanReport
 func (sc *Scanner) ScanWith(ctx context.Context, root store.WatchedRoot, opts ScanOptions) (ScanReport, error) {
 	var report ScanReport
 
-	known, err := sc.collectKnownFontIDs(ctx, func(f store.Font) bool { return f.WatchedRootID == root.ID })
+	known, err := sc.collectKnownFontIDs(ctx, root.ID)
 	if err != nil {
 		return report, fmt.Errorf("collect known: %w", err)
 	}
@@ -149,9 +149,7 @@ type SystemFontFile struct {
 // Files with an unsupported extension (.fon, ...) are skipped.
 func (sc *Scanner) SyncSystemFonts(ctx context.Context, files []SystemFontFile, opts ScanOptions) (ScanReport, error) {
 	var report ScanReport
-	known, err := sc.collectKnownFontIDs(ctx, func(f store.Font) bool {
-		return f.Source == store.FontSourceSystemHKLM || f.Source == store.FontSourceSystemHKCU
-	})
+	known, err := sc.collectKnownFontIDs(ctx, 0)
 	if err != nil {
 		return report, fmt.Errorf("collect known: %w", err)
 	}
@@ -180,8 +178,8 @@ func (sc *Scanner) ingest(ctx context.Context, abs string, info fs.FileInfo, sou
 	// vanished from a rewritten collection) are ignored so they do not
 	// force a re-parse on every scan; a path whose rows are all
 	// unavailable is re-parsed so a returning file is restored.
-	if existing, err := sc.store.ListFontsByPath(ctx, abs); err == nil && !opts.Force {
-		var live []store.Font
+	if existing, err := sc.store.ListFileStatesByPath(ctx, abs); err == nil && !opts.Force {
+		var live []store.FileState
 		unchanged := true
 		for _, f := range existing {
 			if !f.Available {
@@ -271,24 +269,18 @@ func (sc *Scanner) markMissing(ctx context.Context, known, seen map[int64]struct
 	return nil
 }
 
-// collectKnownFontIDs returns the set of available font IDs matching
-// keep. The scanner uses it as the starting point for the
-// missing-detection sweep at the end of a scan.
-//
-// Implementation: ListFonts then filter in-Go. v1's font count is
-// well below the threshold where a SQL-side filter would matter; if
-// profiling later changes that, add ListFontIDsByWatchedRoot to the
-// store.
-func (sc *Scanner) collectKnownFontIDs(ctx context.Context, keep func(store.Font) bool) (map[int64]struct{}, error) {
-	all, err := sc.store.ListFonts(ctx, store.FontFilter{AvailableOnly: true})
+// collectKnownFontIDs returns the available font IDs in the watched root
+// (rootID > 0) or, for rootID == 0, the available system fonts. The
+// scanner uses it as the starting point for the missing-detection sweep
+// at the end of a scan.
+func (sc *Scanner) collectKnownFontIDs(ctx context.Context, rootID int64) (map[int64]struct{}, error) {
+	ids, err := sc.store.ListAvailableFontIDs(ctx, rootID)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[int64]struct{})
-	for _, f := range all {
-		if keep(f) {
-			out[f.ID] = struct{}{}
-		}
+	out := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		out[id] = struct{}{}
 	}
 	return out, nil
 }

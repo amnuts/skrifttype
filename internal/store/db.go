@@ -30,38 +30,81 @@ var migrationsFS embed.FS
 // Store wraps a *sql.DB plus the schema discipline this package owns.
 // All operations on the database go through methods on this type.
 type Store struct {
+	// db is the single writer connection: every write and every
+	// transaction goes through it, so writers never contend.
 	db *sql.DB
+	// rdb serves plain reads. For file databases it is a separate pool,
+	// so in WAL mode the UI's reads never queue behind a rescan's
+	// writes or a long read; for :memory: it is db itself (a memory
+	// database is private to its connection).
+	rdb *sql.DB
 }
+
+// writerPragmas apply to the writer connection. synchronous(NORMAL) is
+// durable across application crashes in WAL mode and avoids an fsync on
+// every commit.
+const writerPragmas = "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+
+// readerPragmas apply to each read-pool connection; query_only keeps a
+// stray write from ever taking the write lock outside the writer.
+const readerPragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
+
+// readPoolSize bounds concurrent readers (UI calls, font file requests,
+// background scans).
+const readPoolSize = 4
 
 // Open creates or opens a SQLite database at the given DSN, applies any
 // pending migrations, and returns a Store. The DSN may be ":memory:"
 // for tests or an absolute file path for production. Pragmas for
-// foreign-key enforcement and WAL journaling are enabled.
+// foreign-key enforcement and WAL journaling are enabled. A DSN that
+// already carries parameters is used as given, with one connection.
 func Open(ctx context.Context, dsn string) (*Store, error) {
+	custom := strings.Contains(dsn, "?")
+	memory := dsn == ":memory:" || strings.Contains(dsn, "mode=memory")
 	connDSN := dsn
-	if !strings.Contains(connDSN, "?") {
-		connDSN += "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	if !custom {
+		connDSN += "?" + writerPragmas
 	}
 
 	db, err := sql.Open("sqlite", connDSN)
 	if err != nil {
 		return nil, fmt.Errorf("sql.Open: %w", err)
 	}
-	// :memory: databases are per-connection; SetMaxOpenConns(1) keeps
-	// the test DSN single-connection so the schema we apply is the
-	// schema subsequent queries see. For file DSNs the same setting
-	// is conservative but harmless given our query volumes.
+	// One writer connection. :memory: databases are per-connection, so
+	// for tests this is also what makes the schema we apply the schema
+	// subsequent queries see; applyMigrationFKOff relies on it too.
 	db.SetMaxOpenConns(1)
 
 	if err := runMigrations(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("runMigrations: %w", err)
 	}
-	return &Store{db: db}, nil
+
+	rdb := db
+	if !custom && !memory {
+		// Opened after migrations so readers never see a partial schema.
+		rdb, err = sql.Open("sqlite", dsn+"?"+readerPragmas)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sql.Open (reader): %w", err)
+		}
+		rdb.SetMaxOpenConns(readPoolSize)
+		rdb.SetMaxIdleConns(readPoolSize)
+	}
+	return &Store{db: db, rdb: rdb}, nil
 }
 
-// Close closes the underlying *sql.DB.
-func (s *Store) Close() error { return s.db.Close() }
+// Close closes the underlying connection pools.
+func (s *Store) Close() error {
+	var rerr error
+	if s.rdb != s.db {
+		rerr = s.rdb.Close()
+	}
+	if err := s.db.Close(); err != nil {
+		return err
+	}
+	return rerr
+}
 
 // DB returns the underlying *sql.DB. Used by tests and by future
 // packages that need raw access; production code in this package

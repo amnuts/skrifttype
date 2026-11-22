@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"encoding/binary"
 	"io"
 	"net/http"
@@ -36,8 +37,16 @@ func (g *nopGDI) AddFontResource(p string) (int, error) {
 func (g *nopGDI) RemoveFontResource(p string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.loaded[p] <= 0 {
+		return errors.New("RemoveFontResourceExW returned 0") // as Windows does
+	}
 	g.loaded[p]--
 	return nil
+}
+func (g *nopGDI) IsLoaded(p string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.loaded[p] > 0, nil
 }
 func (g *nopGDI) BroadcastFontChange() error { return nil }
 

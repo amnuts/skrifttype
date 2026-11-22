@@ -9,6 +9,11 @@ import type {} from "../github.com/wailsapp/wails/v3/internal/eventdata.js";
 import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 
 /**
+ * Name of the custom event "activation:restore".
+ */
+export const ActivationRestore = "activation:restore";
+
+/**
  * Name of the custom event "library:changed".
  */
 export const LibraryChanged = "library:changed";

@@ -12,6 +12,7 @@ import type * as api$0 from "../../../../amnuts/skrifttype/internal/api/models.j
 declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
+            "activation:restore": api$0.RestoreStatusDTO;
             "library:changed": api$0.ScanReportDTO;
             "library:scanning": boolean;
         }

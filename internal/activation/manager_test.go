@@ -19,6 +19,7 @@ type fakeGDI struct {
 	removes    []string
 	broadcasts int
 	failAdd    map[string]bool
+	probeErr   bool // IsLoaded fails, as if the probe were unavailable
 }
 
 func newFakeGDI() *fakeGDI {
@@ -41,6 +42,13 @@ func (g *fakeGDI) RemoveFontResource(path string) error {
 	g.removes = append(g.removes, path)
 	g.refs[path]--
 	return nil
+}
+
+func (g *fakeGDI) IsLoaded(path string) (bool, error) {
+	if g.probeErr {
+		return false, errors.New("GetFontResourceInfoW unavailable")
+	}
+	return g.refs[path] > 0, nil
 }
 
 func (g *fakeGDI) BroadcastFontChange() error { g.broadcasts++; return nil }

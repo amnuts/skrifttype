@@ -56,9 +56,24 @@ export class CollectionsSidebar extends LitElement {
     this.bulkBusy = true;
     try { await this.act.setAllActive(turnOn); } catch (err) { window.alert(`Couldn't change fonts: ${err}`); }
     try {
-      await this.cols.refresh();
-      if (this.lib.scope === 'active') await this.lib.refresh();
+      await Promise.allSettled([this.cols.refresh(), this.lib.scope === 'active' ? this.lib.refresh() : undefined]);
     } finally { this.bulkBusy = false; }
+  }
+  /**
+   * Flips the collection and its fonts at once, rolls both back if the
+   * backend refuses, then reloads what the change affects in parallel.
+   */
+  private async toggleCollection(c: Collection) {
+    const on = !c.active;
+    try {
+      await this.cols.setActive(c.id, on, () => this.act.setCollectionActive(c.id, on, c.fontIds));
+    } catch (err) {
+      window.alert(`Couldn't switch the collection ${on ? 'on' : 'off'}: ${err}`);
+    }
+    await Promise.allSettled([
+      this.act.refresh(), this.cols.refresh(),
+      this.lib.scope === 'active' ? this.lib.refresh() : undefined,
+    ]);
   }
   private pick(s: Scope) { this.lib.setScope(s); }
 
@@ -74,8 +89,7 @@ export class CollectionsSidebar extends LitElement {
     const ids = draggedFonts(e.dataTransfer);
     if (!ids.length) return;
     await this.cols.addFonts(cid, ids);
-    await this.act.refresh();
-    if (this.lib.scope === cid) await this.lib.refresh();
+    await Promise.allSettled([this.act.refresh(), this.lib.scope === cid ? this.lib.refresh() : undefined]);
   }
   private async save(e: CustomEvent<{ name: string; color: string }>) {
     const c = this.editing;
@@ -87,8 +101,8 @@ export class CollectionsSidebar extends LitElement {
     e.stopPropagation();
     if (!window.confirm(`Delete the collection "${name}"? Its fonts stay in your library.`)) return;
     await this.cols.remove(cid);
-    await this.act.refresh();
     if (this.lib.scope === cid) this.lib.setScope('all');
+    await this.act.refresh();
   }
   private async create(e: CustomEvent<NewCollection & { includeSelected: boolean }>) {
     const { includeSelected, ...input } = e.detail;
@@ -121,7 +135,7 @@ export class CollectionsSidebar extends LitElement {
           <button class="edit" title="Edit collection" aria-label="Edit collection" @click=${(e: Event) => { e.stopPropagation(); this.editing = c; }}>✎</button>
           <button class="del" title="Delete collection" aria-label="Delete collection" @click=${(e: Event) => this.deleteCollection(e, c.id, c.name)}>×</button>
           <span class="count">${c.fontIds.length}</span>
-          <ui-toggle ?on=${c.active} @toggle=${(e: Event) => { e.stopPropagation(); this.act.setCollectionActive(c.id, !c.active).then(() => this.cols.refresh()); }}></ui-toggle>
+          <ui-toggle ?on=${c.active} @toggle=${(e: Event) => { e.stopPropagation(); void this.toggleCollection(c); }}></ui-toggle>
         </div>`)}
       <div class="new" @click=${() => (this.dialogOpen = true)}>+ New collection</div>
       <collection-dialog ?open=${this.dialogOpen || this.editing !== null} .collection=${this.editing} .selectedCount=${this.lib.selectedIds.length}

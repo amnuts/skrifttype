@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // ActivationKind identifies the kind of source claiming a font is
@@ -92,7 +94,7 @@ func (s *Store) RemoveActivationSource(ctx context.Context, fontID int64, src Ac
 
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM activations
-		 WHERE font_id = ? AND source_kind = ? AND COALESCE(source_id, 0) = COALESCE(?, 0)`,
+		 WHERE font_id = ? AND source_kind = ? AND source_id IS ?`,
 		fontID, src.Kind, src.SourceID,
 	); err != nil {
 		return false, fmt.Errorf("delete activation: %w", err)
@@ -118,68 +120,105 @@ func (s *Store) RemoveActivationSource(ctx context.Context, fontID int64, src Ac
 // full member list to activate; pass nil to deactivate). For
 // single-font manual toggles, use AddActivationSource /
 // RemoveActivationSource directly.
+//
+// Only the rows that change are written, and the global diff is computed
+// over the fonts the source held or now holds, so the cost is
+// proportional to this source, not to the whole active set.
 func (s *Store) ReplaceActivationSet(ctx context.Context, src ActivationSource, fontIDs []int64) (ActivationDiff, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ActivationDiff{}, fmt.Errorf("begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	before, err := readDistinctActiveFontIDs(ctx, tx)
-	if err != nil {
-		return ActivationDiff{}, fmt.Errorf("read before: %w", err)
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM activations
-		 WHERE source_kind = ? AND COALESCE(source_id, 0) = COALESCE(?, 0)`,
-		src.Kind, src.SourceID,
-	); err != nil {
-		return ActivationDiff{}, fmt.Errorf("clear source: %w", err)
-	}
-
-	now := nowUnix()
-	for _, fid := range fontIDs {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT OR IGNORE INTO activations (font_id, source_kind, source_id, activated_at)
-			 VALUES (?, ?, ?, ?)`,
-			fid, src.Kind, src.SourceID, now,
-		); err != nil {
-			return ActivationDiff{}, fmt.Errorf("insert activation: %w", err)
+	return s.activationTx(ctx, func(tx *sql.Tx) (map[int64]struct{}, error) {
+		held, err := fontIDsForSourceTx(ctx, tx, src)
+		if err != nil {
+			return nil, err
 		}
-	}
+		touched := make(map[int64]struct{}, len(held)+len(fontIDs))
+		for _, id := range held {
+			touched[id] = struct{}{}
+		}
+		for _, id := range fontIDs {
+			touched[id] = struct{}{}
+		}
+		return touched, nil
+	}, func(tx *sql.Tx) error {
+		desired := idsJSON(fontIDs)
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM activations
+			 WHERE source_kind = ? AND source_id IS ?
+			   AND font_id NOT IN (SELECT value FROM json_each(?))`,
+			src.Kind, src.SourceID, desired,
+		); err != nil {
+			return fmt.Errorf("clear source: %w", err)
+		}
+		return insertActivationsTx(ctx, tx, src, desired)
+	})
+}
 
-	after, err := readDistinctActiveFontIDs(ctx, tx)
-	if err != nil {
-		return ActivationDiff{}, fmt.Errorf("read after: %w", err)
-	}
+// AddActivations gives each font the source (an existing row is kept)
+// in one transaction and returns the change to the global active set.
+func (s *Store) AddActivations(ctx context.Context, src ActivationSource, fontIDs []int64) (ActivationDiff, error) {
+	return s.activationTx(ctx, touchedIDs(fontIDs), func(tx *sql.Tx) error {
+		return insertActivationsTx(ctx, tx, src, idsJSON(fontIDs))
+	})
+}
 
-	if err := tx.Commit(); err != nil {
-		return ActivationDiff{}, fmt.Errorf("commit: %w", err)
-	}
-
-	return computeActivationDiff(before, after), nil
+// RemoveActivations drops the source from each font in one transaction
+// and returns the change to the global active set.
+func (s *Store) RemoveActivations(ctx context.Context, src ActivationSource, fontIDs []int64) (ActivationDiff, error) {
+	return s.activationTx(ctx, touchedIDs(fontIDs), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM activations
+			 WHERE source_kind = ? AND source_id IS ?
+			   AND font_id IN (SELECT value FROM json_each(?))`,
+			src.Kind, src.SourceID, idsJSON(fontIDs),
+		); err != nil {
+			return fmt.Errorf("remove activations: %w", err)
+		}
+		return nil
+	})
 }
 
 // ClearActivations removes every activation source from each font in one
 // transaction and returns the resulting change to the global active set.
 func (s *Store) ClearActivations(ctx context.Context, fontIDs []int64) (ActivationDiff, error) {
+	return s.activationTx(ctx, touchedIDs(fontIDs), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM activations WHERE font_id IN (SELECT value FROM json_each(?))`, idsJSON(fontIDs),
+		); err != nil {
+			return fmt.Errorf("clear activations: %w", err)
+		}
+		return nil
+	})
+}
+
+// activationTx runs write in one transaction and returns how the global
+// active set changed. Only fonts in the set returned by touched can
+// change, so the before/after reads are limited to them.
+func (s *Store) activationTx(ctx context.Context, touched func(*sql.Tx) (map[int64]struct{}, error), write func(*sql.Tx) error) (ActivationDiff, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ActivationDiff{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	before, err := readDistinctActiveFontIDs(ctx, tx)
+	ids, err := touched(tx)
+	if err != nil {
+		return ActivationDiff{}, fmt.Errorf("touched: %w", err)
+	}
+	if len(ids) == 0 {
+		return ActivationDiff{}, nil
+	}
+	list := make([]int64, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	scope := idsJSON(list)
+	before, err := activeAmongTx(ctx, tx, scope)
 	if err != nil {
 		return ActivationDiff{}, fmt.Errorf("read before: %w", err)
 	}
-	for _, id := range fontIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM activations WHERE font_id = ?`, id); err != nil {
-			return ActivationDiff{}, fmt.Errorf("clear activations: %w", err)
-		}
+	if err := write(tx); err != nil {
+		return ActivationDiff{}, err
 	}
-	after, err := readDistinctActiveFontIDs(ctx, tx)
+	after, err := activeAmongTx(ctx, tx, scope)
 	if err != nil {
 		return ActivationDiff{}, fmt.Errorf("read after: %w", err)
 	}
@@ -189,10 +228,181 @@ func (s *Store) ClearActivations(ctx context.Context, fontIDs []int64) (Activati
 	return computeActivationDiff(before, after), nil
 }
 
+func touchedIDs(ids []int64) func(*sql.Tx) (map[int64]struct{}, error) {
+	return func(*sql.Tx) (map[int64]struct{}, error) {
+		out := make(map[int64]struct{}, len(ids))
+		for _, id := range ids {
+			out[id] = struct{}{}
+		}
+		return out, nil
+	}
+}
+
+func insertActivationsTx(ctx context.Context, tx *sql.Tx, src ActivationSource, ids string) error {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO activations (font_id, source_kind, source_id, activated_at)
+		 SELECT DISTINCT value, ?, ?, ? FROM json_each(?)`,
+		src.Kind, src.SourceID, nowUnix(), ids,
+	); err != nil {
+		return fmt.Errorf("insert activations: %w", err)
+	}
+	return nil
+}
+
+// activeAmongTx returns which of the fonts in ids (a JSON array) have
+// at least one activation row.
+func activeAmongTx(ctx context.Context, tx *sql.Tx, ids string) (map[int64]struct{}, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT font_id FROM activations WHERE font_id IN (SELECT value FROM json_each(?))`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]struct{})
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+func fontIDsForSourceTx(ctx context.Context, tx *sql.Tx, src ActivationSource) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT font_id FROM activations WHERE source_kind = ? AND source_id IS ?`, src.Kind, src.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// idsJSON encodes ids as a JSON array for json_each, which lets one
+// statement take any number of IDs.
+func idsJSON(ids []int64) string {
+	if len(ids) == 0 {
+		return "[]"
+	}
+	b := make([]byte, 0, len(ids)*6+2)
+	b = append(b, '[')
+	for i, id := range ids {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, id, 10)
+	}
+	return string(append(b, ']'))
+}
+
+// ActivationCandidate is the part of a font row that decides whether it
+// can be activated.
+type ActivationCandidate struct {
+	ID        int64
+	Path      string
+	Format    string
+	Source    FontSource
+	Available bool
+}
+
+// ListActivationCandidates returns the given fonts keyed by ID; unknown
+// IDs are absent.
+func (s *Store) ListActivationCandidates(ctx context.Context, ids []int64) (map[int64]ActivationCandidate, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT id, path, format, source, available FROM fonts WHERE id IN (SELECT value FROM json_each(?))`, idsJSON(ids))
+	if err != nil {
+		return nil, fmt.Errorf("list activation candidates: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]ActivationCandidate, len(ids))
+	for rows.Next() {
+		var c ActivationCandidate
+		var avail int
+		if err := rows.Scan(&c.ID, &c.Path, &c.Format, &c.Source, &avail); err != nil {
+			return nil, err
+		}
+		c.Available = avail != 0
+		out[c.ID] = c
+	}
+	return out, rows.Err()
+}
+
+// ListPathsOfFonts returns the distinct file paths of the given fonts,
+// sorted.
+func (s *Store) ListPathsOfFonts(ctx context.Context, ids []int64) ([]string, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT DISTINCT path FROM fonts WHERE id IN (SELECT value FROM json_each(?)) ORDER BY path`, idsJSON(ids))
+	if err != nil {
+		return nil, fmt.Errorf("list paths of fonts: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListLoadableActiveByPath is ListLoadableActivePaths restricted to the
+// given paths: for each path that should be loaded it returns the active,
+// loadable font IDs that use it. A path absent from the result should not
+// be loaded.
+//
+// Paths are bound one parameter each (not passed as JSON), so a Windows
+// file name that is not valid UTF-16 still matches byte for byte. Keep
+// the slice small (the manager passes at most a batch).
+func (s *Store) ListLoadableActiveByPath(ctx context.Context, paths []string) (map[string][]int64, error) {
+	if len(paths) == 0 {
+		return map[string][]int64{}, nil
+	}
+	args := make([]any, 0, len(paths)+1)
+	for _, p := range paths {
+		args = append(args, p)
+	}
+	args = append(args, FontSourceLibrary)
+	rows, err := s.rdb.QueryContext(ctx, `
+SELECT f.id, f.path
+FROM fonts f
+LEFT JOIN watched_roots w ON w.id = f.watched_root_id
+WHERE f.path IN (?`+strings.Repeat(",?", len(paths)-1)+`)
+  AND f.source = ? AND f.available = 1 AND f.format NOT IN ('woff', 'woff2') AND (w.id IS NULL OR w.enabled = 1)
+  AND EXISTS (SELECT 1 FROM activations a WHERE a.font_id = f.id)
+ORDER BY f.id`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list loadable active by path: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string][]int64)
+	for rows.Next() {
+		var id int64
+		var path string
+		if err := rows.Scan(&id, &path); err != nil {
+			return nil, err
+		}
+		out[path] = append(out[path], id)
+	}
+	return out, rows.Err()
+}
+
 // IsActive returns true if the font has at least one activation source.
 func (s *Store) IsActive(ctx context.Context, fontID int64) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.rdb.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM activations WHERE font_id = ?`, fontID,
 	).Scan(&n)
 	if err != nil {
@@ -204,7 +414,7 @@ func (s *Store) IsActive(ctx context.Context, fontID int64) (bool, error) {
 // ListActiveFontIDs returns the IDs of all currently-active fonts in
 // ascending order.
 func (s *Store) ListActiveFontIDs(ctx context.Context) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT DISTINCT font_id FROM activations ORDER BY font_id`,
 	)
 	if err != nil {
@@ -225,7 +435,7 @@ func (s *Store) ListActiveFontIDs(ctx context.Context) ([]int64, error) {
 // ListActivationSourcesForFont returns the activation sources currently
 // keeping the font active, ordered by (kind, source_id).
 func (s *Store) ListActivationSourcesForFont(ctx context.Context, fontID int64) ([]ActivationSource, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT source_kind, source_id FROM activations
 		 WHERE font_id = ? ORDER BY source_kind, COALESCE(source_id, 0)`,
 		fontID,
@@ -257,25 +467,6 @@ func isActiveTx(ctx context.Context, tx *sql.Tx, fontID int64) (bool, error) {
 	return n > 0, nil
 }
 
-// readDistinctActiveFontIDs is the within-transaction equivalent of
-// ListActiveFontIDs.
-func readDistinctActiveFontIDs(ctx context.Context, tx *sql.Tx) (map[int64]struct{}, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT font_id FROM activations`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[int64]struct{})
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out[id] = struct{}{}
-	}
-	return out, rows.Err()
-}
-
 // computeActivationDiff returns the symmetric difference of two
 // distinct-font-id sets: NewlyActive = after \ before, NewlyInactive =
 // before \ after. Output slices are sorted ascending.
@@ -305,7 +496,7 @@ type ActivationRow struct {
 // ListActivations returns every activation row, ordered by font then
 // source. Used to build the per-font source map the UI displays.
 func (s *Store) ListActivations(ctx context.Context) ([]ActivationRow, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT font_id, source_kind, source_id FROM activations
 		 ORDER BY font_id, source_kind, COALESCE(source_id, 0)`,
 	)
@@ -327,9 +518,9 @@ func (s *Store) ListActivations(ctx context.Context) ([]ActivationRow, error) {
 // ListFontIDsForSource returns the fonts held active by exactly this
 // source, in ascending order.
 func (s *Store) ListFontIDsForSource(ctx context.Context, src ActivationSource) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT font_id FROM activations
-		 WHERE source_kind = ? AND COALESCE(source_id, 0) = COALESCE(?, 0)
+		 WHERE source_kind = ? AND source_id IS ?
 		 ORDER BY font_id`,
 		src.Kind, src.SourceID,
 	)
@@ -351,7 +542,7 @@ func (s *Store) ListFontIDsForSource(ctx context.Context, src ActivationSource) 
 // ListLibraryPaths returns every distinct file path of a library font,
 // whether or not it is available or currently active.
 func (s *Store) ListLibraryPaths(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT path FROM fonts WHERE source = ? ORDER BY path`, FontSourceLibrary)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT DISTINCT path FROM fonts WHERE source = ? ORDER BY path`, FontSourceLibrary)
 	if err != nil {
 		return nil, fmt.Errorf("list library paths: %w", err)
 	}
@@ -375,7 +566,7 @@ func (s *Store) ListLibraryPaths(ctx context.Context) ([]string, error) {
 // source of paths for reconcile, so a stale activation row for a web font
 // never reaches AddFontResource.
 func (s *Store) ListLoadableActivePaths(ctx context.Context) (map[int64]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 SELECT DISTINCT f.id, f.path
 FROM activations a
 JOIN fonts f ON f.id = a.font_id

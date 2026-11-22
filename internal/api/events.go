@@ -7,4 +7,5 @@ import "github.com/wailsapp/wails/v3/pkg/application"
 func init() {
 	application.RegisterEvent[bool](EventLibraryScanning)
 	application.RegisterEvent[ScanReportDTO](EventLibraryChanged)
+	application.RegisterEvent[RestoreStatusDTO](EventActivationRestore)
 }

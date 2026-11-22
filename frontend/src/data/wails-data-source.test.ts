@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const LibraryService = { ListFonts: vi.fn(), GetFont: vi.fn(), GetGlyphRanges: vi.fn(), Rescan: vi.fn(), IsScanning: vi.fn() };
 const ActivationService = {
   GetActiveSet: vi.fn(), ActivateManual: vi.fn(), DeactivateManual: vi.fn(),
-  ActivateCollection: vi.fn(), DeactivateCollection: vi.fn(), Rebroadcast: vi.fn(),
+  ActivateCollection: vi.fn(), DeactivateCollection: vi.fn(), Rebroadcast: vi.fn(), RestoreStatus: vi.fn(),
 };
 const CollectionService = {
   ListCollections: vi.fn(), CreateCollection: vi.fn(), AddToCollection: vi.fn(),
@@ -21,6 +21,7 @@ vi.mock('../../bindings/github.com/amnuts/skrifttype/internal/api', () => ({
 vi.mock('@wailsio/runtime', () => ({ Events: { On: vi.fn(() => () => {}) } }));
 
 const { WailsDataSource } = await import('./wails-data-source');
+const { Events } = await import('@wailsio/runtime');
 
 const dto = {
   id: 7, family: 'Inter', cssFamily: 'skrift-7', classification: 'sans', source: 'library',
@@ -65,6 +66,32 @@ describe('WailsDataSource', () => {
   it('parses active-set keys back to numbers and drops empty entries', async () => {
     ActivationService.GetActiveSet.mockResolvedValue({ '7': ['manual', 'collection:2'], '9': null });
     expect(await ds.getActiveSet()).toEqual({ sources: { 7: ['manual', 'collection:2'] } });
+  });
+
+  it('reads the restore status, filling in a null result', async () => {
+    ActivationService.RestoreStatus.mockResolvedValueOnce({ running: true, done: 340, total: 1078 });
+    expect(await ds.restoreStatus()).toEqual({ running: true, done: 340, total: 1078 });
+    ActivationService.RestoreStatus.mockResolvedValueOnce(null);
+    expect(await ds.restoreStatus()).toEqual({ running: false, done: 0, total: 0 });
+  });
+
+  it('forwards activation:restore events', () => {
+    const handler = vi.fn();
+    ds.onActivationRestore(handler);
+    const on = vi.mocked(Events.On);
+    expect(on).toHaveBeenCalledWith('activation:restore', expect.any(Function));
+    const cb = on.mock.calls.find(([name]) => name === 'activation:restore')![1] as (e: { data: unknown }) => void;
+    cb({ data: { running: false, done: 5, total: 5 } });
+    expect(handler).toHaveBeenCalledWith({ running: false, done: 5, total: 5 });
+  });
+
+  it('passes the changed flag of library:changed through', () => {
+    const changed = vi.fn();
+    ds.onLibraryEvents({ changed });
+    const on = vi.mocked(Events.On);
+    const cb = on.mock.calls.find(([name]) => name === 'library:changed')![1] as (e: { data: unknown }) => void;
+    cb({ data: { scanned: 0, skipped: 3, errored: 0, missing: 0, changed: false } });
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ changed: false }));
   });
 
   it('derives feature names from the record', async () => {

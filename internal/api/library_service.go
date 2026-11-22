@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/amnuts/skrifttype/internal/activation"
 	"github.com/amnuts/skrifttype/internal/library"
@@ -25,6 +26,9 @@ const (
 	// EventActivationProgress carries an ActivationProgressDTO while a bulk
 	// on/off of many fonts runs.
 	EventActivationProgress = "activation:progress"
+	// EventActivationRestore carries a RestoreStatusDTO while the launch
+	// restore re-loads the fonts that were active at the last quit.
+	EventActivationRestore = "activation:restore"
 )
 
 // Emitter sends an event to the frontend. main wires it to
@@ -50,6 +54,9 @@ type ScanReportDTO struct {
 	Errored int    `json:"errored"`
 	Missing int    `json:"missing"`
 	Error   string `json:"error,omitempty"`
+	// Changed is false when the rescan found nothing new, so the UI can
+	// skip reloading.
+	Changed bool `json:"changed"`
 }
 
 // LibraryService exposes the font catalogue and rescanning.
@@ -68,7 +75,20 @@ type LibraryService struct {
 	mu      sync.Mutex
 	running bool
 	again   bool
-	done    chan struct{} // closed when the current rescan loop exits
+	// dirty is set by Rescan: the caller knows something changed (a
+	// folder was added, removed or toggled, a font installed), so the
+	// next pass refreshes the catalogue and the loaded fonts whatever
+	// the scan finds.
+	dirty bool
+	done  chan struct{} // closed when the current rescan loop exits
+
+	// The reconcile after a rescan runs on its own coalesced loop: it can
+	// take minutes of throttled font loads (e.g. a folder of active fonts
+	// re-enabled, or while the launch restore is still loading), and the
+	// scan's results and the next scan must not wait for it.
+	recRunning bool
+	recAgain   bool
+	recDone    chan struct{} // closed when the current reconcile loop exits
 }
 
 // NewLibraryService wires the service. ctx should be cancelled on
@@ -205,8 +225,12 @@ func (s *LibraryService) GetGlyphRanges(id int64) ([]RangeDTO, error) {
 	if !ok {
 		return []RangeDTO{}, nil
 	}
-	out := make([]RangeDTO, 0, len(fam.ranges))
-	for _, r := range fam.ranges {
+	ranges, err := s.cat.rangesOf(context.Background(), fam)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RangeDTO, 0, len(ranges))
+	for _, r := range ranges {
 		out = append(out, RangeDTO{Start: r.Lo, End: r.Hi})
 	}
 	return out, nil
@@ -222,9 +246,19 @@ func (s *LibraryService) IsScanning() bool {
 // Rescan queues a rescan of every enabled folder and the system fonts
 // and returns immediately. Requests made while a scan is running are
 // coalesced into one follow-up scan. Progress arrives as
-// library:scanning / library:changed events.
-func (s *LibraryService) Rescan() {
+// library:scanning / library:changed events. The catalogue and loaded
+// fonts are refreshed afterwards even if the scan finds nothing new.
+func (s *LibraryService) Rescan() { s.queue(true) }
+
+// CatchUp is Rescan for picking up changes made while the app was closed:
+// when the scan finds nothing new it leaves the catalogue and the loaded
+// fonts alone, and reports changed=false. (A function rather than a
+// method so it is not bound to the frontend.)
+func CatchUp(s *LibraryService) { s.queue(false) }
+
+func (s *LibraryService) queue(dirty bool) {
 	s.mu.Lock()
+	s.dirty = s.dirty || dirty
 	if s.running {
 		s.again = true
 		s.mu.Unlock()
@@ -239,7 +273,16 @@ func (s *LibraryService) Rescan() {
 	go func() {
 		defer close(done)
 		for {
-			s.emit(EventLibraryChanged, s.rescanOnce(s.ctx))
+			s.mu.Lock()
+			force := s.dirty
+			s.dirty = false
+			s.mu.Unlock()
+			s.emit(EventLibraryChanged, s.rescanOnce(s.ctx, force))
+			// Files may have appeared, vanished, or had their folder
+			// disabled. When nothing changed this is one query and no
+			// font-table work, unless an earlier load failed, which it
+			// retries.
+			s.reconcileSoon()
 			s.mu.Lock()
 			if !s.again || s.ctx.Err() != nil {
 				s.running = false
@@ -253,8 +296,22 @@ func (s *LibraryService) Rescan() {
 	}()
 }
 
-// wait blocks until any in-flight rescan loop has finished. For tests
-// and orderly shutdown.
+// WaitRescans blocks until any in-flight rescan and the reconcile it
+// started have finished, or until timeout. For orderly shutdown; reports
+// whether they finished.
+func WaitRescans(s *LibraryService, timeout time.Duration) bool {
+	finished := make(chan struct{})
+	go func() { s.wait(); close(finished) }()
+	select {
+	case <-finished:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// wait blocks until any in-flight rescan loop, and then any reconcile
+// loop (which a rescan starts), has finished.
 func (s *LibraryService) wait() {
 	s.mu.Lock()
 	done := s.done
@@ -262,9 +319,15 @@ func (s *LibraryService) wait() {
 	if done != nil {
 		<-done
 	}
+	s.mu.Lock()
+	rec := s.recDone
+	s.mu.Unlock()
+	if rec != nil {
+		<-rec
+	}
 }
 
-func (s *LibraryService) rescanOnce(ctx context.Context) ScanReportDTO {
+func (s *LibraryService) rescanOnce(ctx context.Context, force bool) ScanReportDTO {
 	var system []library.SystemFontFile
 	if s.sysEnum != nil {
 		fonts, err := s.sysEnum.EnumerateSystemFonts()
@@ -287,12 +350,51 @@ func (s *LibraryService) rescanOnce(ctx context.Context) ScanReportDTO {
 		s.log.Warn("library: rescan", "err", err)
 		dto.Error = err.Error()
 	}
-	s.cat.Invalidate()
-	// Files may have appeared, vanished, or had their folder disabled.
-	if _, err := s.mgr.Reconcile(ctx); err != nil {
-		s.log.Warn("library: reconcile after rescan", "err", err)
+	// A failed scan may have changed some rows before it stopped.
+	dto.Changed = force || err != nil || rep.Scanned+rep.Errored+rep.Missing > 0
+	if dto.Changed {
+		// Build the new catalogue here, before library:changed goes out,
+		// so the UI's reload finds it ready; until then readers keep the
+		// old one instead of waiting on the build.
+		if err := s.cat.Refresh(ctx); err != nil {
+			s.cat.Invalidate() // the next read rebuilds
+			if ctx.Err() == nil {
+				s.log.Warn("library: rebuild catalogue", "err", err)
+			}
+		}
 	}
 	return dto
+}
+
+// reconcileSoon brings the loaded fonts in line with the store in the
+// background; requests made while one runs are coalesced into one more.
+func (s *LibraryService) reconcileSoon() {
+	s.mu.Lock()
+	if s.recRunning {
+		s.recAgain = true
+		s.mu.Unlock()
+		return
+	}
+	s.recRunning = true
+	s.recDone = make(chan struct{})
+	done := s.recDone
+	s.mu.Unlock()
+	go func() {
+		defer close(done)
+		for {
+			if _, err := s.mgr.Reconcile(s.ctx); err != nil && !errors.Is(err, activation.ErrClosed) && s.ctx.Err() == nil {
+				s.log.Warn("library: reconcile after rescan", "err", err)
+			}
+			s.mu.Lock()
+			if !s.recAgain || s.ctx.Err() != nil {
+				s.recRunning = false
+				s.mu.Unlock()
+				return
+			}
+			s.recAgain = false
+			s.mu.Unlock()
+		}
+	}()
 }
 
 func toSet(ids []int64) map[int64]struct{} {

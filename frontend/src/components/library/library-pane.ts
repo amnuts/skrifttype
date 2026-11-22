@@ -59,6 +59,10 @@ export class LibraryPane extends LitElement {
     e.detail.multi ? this.lib.toggleMulti(e.detail.id) : this.lib.selectSingle(e.detail.id);
   }
   render() {
+    if (!this.lib.loaded) {
+      // Nothing has loaded yet: an empty list doesn't mean "no fonts" so far.
+      return html`<div class="empty">${this.lib.failed ? "Couldn't load your fonts." : 'Loading fonts…'}</div>`;
+    }
     if (!this.lib.loading && this.lib.fonts.length === 0) {
       const col = typeof this.lib.scope === 'number' ? this.cols.collections.find((c) => c.id === this.lib.scope) : undefined;
       const filtered = this.lib.search.trim() !== '' || this.lib.classifications.length > 0;

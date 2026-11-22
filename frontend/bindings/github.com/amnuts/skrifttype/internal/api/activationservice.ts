@@ -82,3 +82,11 @@ export function GetActiveSet(): $CancellablePromise<{ [_ in `${number}`]?: strin
 export function Rebroadcast(): $CancellablePromise<void> {
     return $Call.ByID(2914404664);
 }
+
+/**
+ * RestoreStatus returns the launch restore's progress. Events sent before
+ * the frontend subscribed are lost, so it asks once on startup.
+ */
+export function RestoreStatus(): $CancellablePromise<$models.RestoreStatusDTO> {
+    return $Call.ByID(337051804);
+}

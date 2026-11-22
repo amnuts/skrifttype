@@ -8,6 +8,7 @@ import { PreferencesStore } from '../state/preferences-store';
 import { LibraryStore } from '../state/library-store';
 import { ActivationStore } from '../state/activation-store';
 import { CollectionsStore } from '../state/collections-store';
+import { RestoreStore } from '../state/restore-store';
 import './chrome/title-bar';
 import './chrome/main-toolbar';
 import './chrome/status-bar';
@@ -29,11 +30,14 @@ export class SkriftApp extends LitElement {
   @provide({ context: libraryContext }) library = new LibraryStore();
   @provide({ context: activationContext }) activation = new ActivationStore();
   @provide({ context: collectionsContext }) collections = new CollectionsStore();
+  /** Background restore of active fonts after startup (status bar only). */
+  private restore = new RestoreStore();
 
   @state() pane: Pane = 'preview';
   @state() settingsOpen = false;
   @state() private scanning = false;
   private offLibraryEvents?: () => void;
+  private offRestore?: () => void;
 
   private tourSteps: TourStep[] = [
     {
@@ -86,30 +90,57 @@ export class SkriftApp extends LitElement {
     .resizer:hover,.resizer.dragging{background:var(--accent)}
   `;
 
-  async connectedCallback() {
+  // Nothing here waits on the backend: the UI renders at once and each
+  // store fills in as its own request lands.
+  connectedCallback() {
     super.connectedCallback();
     const rerender = () => this.requestUpdate();
-    [this.prefs, this.library, this.activation, this.collections].forEach((s) => s.subscribe(rerender));
+    [this.prefs, this.library, this.activation, this.collections, this.restore].forEach((s) => s.subscribe(rerender));
 
-    // A rescan (on launch, or after a folder change) can add, remove or
-    // re-group fonts, so reload every store when it finishes.
+    // Subscribe before asking for any state, so no event is missed. A rescan
+    // (on launch, or after a folder change) can add, remove or re-group fonts,
+    // so reload every store when it reports a change.
+    let scanHeard = false;
     this.offLibraryEvents = dataSource.onLibraryEvents({
-      scanning: (on) => { this.scanning = on; },
-      changed: () => {
-        void Promise.all([this.library.refresh(), this.activation.refresh(), this.collections.refresh()]);
+      scanning: (on) => { scanHeard = true; this.scanning = on; },
+      changed: (report) => {
+        if (report?.changed === false) return; // nothing new; a missing flag counts as changed
+        void this.refreshStores();
       },
     });
-    this.scanning = await dataSource.isScanning();
-    await Promise.all([this.library.refresh(), this.activation.refresh(), this.collections.refresh()]);
+    // The restore reports intent-only changes, but a font that failed to
+    // load may have been dropped, so pick up the final set when it ends.
+    this.offRestore = this.restore.watch(() => { void this.activation.refresh().catch(() => {}); });
 
-    const seen = await dataSource.getPreference(ONBOARDING_SEEN);
-    const roots = await dataSource.listWatchedRoots();
-    if (!seen && roots.length === 0) await this.tour.start();
+    dataSource.isScanning().then(
+      (on) => { if (!scanHeard) this.scanning = on; },
+      (err) => console.warn('skrifttype: could not read scan state', err),
+    );
+    void this.refreshStores();
+    void this.maybeStartTour();
+  }
+
+  private refreshStores() {
+    return Promise.allSettled([this.library.refresh(), this.activation.refresh(), this.collections.refresh()])
+      .then((results) => results.forEach((r) => {
+        if (r.status === 'rejected') console.warn('skrifttype: could not load', r.reason);
+      }));
+  }
+
+  /** First run with no folders yet: offer the tour. Independent of the library load. */
+  private async maybeStartTour() {
+    try {
+      const [seen, roots] = await Promise.all([dataSource.getPreference(ONBOARDING_SEEN), dataSource.listWatchedRoots()]);
+      if (!seen && roots.length === 0) await this.tour.start();
+    } catch (err) {
+      console.warn('skrifttype: could not check onboarding state', err);
+    }
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     this.offLibraryEvents?.();
+    this.offRestore?.();
   }
 
   @state() private dragging: 'left' | 'right' | null = null;
@@ -180,7 +211,7 @@ export class SkriftApp extends LitElement {
           title="Drag to resize" @pointerdown=${this.startResize}></div>
         <div class="col right">${this.renderPane()}</div>
       </div>
-      <status-bar .loading=${this.library.loading} .scanning=${this.scanning}
+      <status-bar .loading=${this.library.loading} .scanning=${this.scanning} .restoring=${this.restore.progress}
         .selected=${this.library.selectedIds.length}></status-bar>
       <settings-dialog ?open=${this.settingsOpen}
         @close=${() => (this.settingsOpen = false)}

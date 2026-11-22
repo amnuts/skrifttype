@@ -77,3 +77,33 @@ func TestGDI_BroadcastFontChangeReturnsNoError(t *testing.T) {
 		t.Fatalf("BroadcastFontChange: %v", err)
 	}
 }
+
+func TestGDI_IsLoadedFollowsAddAndRemove(t *testing.T) {
+	g := winfont.NewGDI()
+	src, err := os.ReadFile(arialPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A private copy, so the system's own arial.ttf (always loaded) does
+	// not answer for it.
+	path := filepath.Join(t.TempDir(), "skrifttype-isloaded-test.ttf")
+	if err := os.WriteFile(path, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := g.IsLoaded(path); err != nil || loaded {
+		t.Fatalf("before add: IsLoaded = %v, %v; want false", loaded, err)
+	}
+	if _, err := g.AddFontResource(path); err != nil {
+		t.Fatalf("AddFontResource: %v", err)
+	}
+	t.Cleanup(func() { _ = g.RemoveFontResource(path) })
+	if loaded, err := g.IsLoaded(path); err != nil || !loaded {
+		t.Fatalf("after add: IsLoaded = %v, %v; want true", loaded, err)
+	}
+	if err := g.RemoveFontResource(path); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := g.IsLoaded(path); err != nil || loaded {
+		t.Fatalf("after remove: IsLoaded = %v, %v; want false", loaded, err)
+	}
+}

@@ -21,6 +21,10 @@ var (
 	user32                    = windows.NewLazySystemDLL("user32.dll")
 	procAddFontResourceExW    = gdi32.NewProc("AddFontResourceExW")
 	procRemoveFontResourceExW = gdi32.NewProc("RemoveFontResourceExW")
+	// GetFontResourceInfoW is exported by gdi32 but undocumented; the
+	// Windows font viewer uses it. IsLoaded falls back to "unknown" if
+	// it is ever missing.
+	procGetFontResourceInfoW = gdi32.NewProc("GetFontResourceInfoW")
 	procPostMessageW          = user32.NewProc("PostMessageW")
 )
 
@@ -66,6 +70,30 @@ func (g *windowsGDI) RemoveFontResource(path string) error {
 		return fmt.Errorf("RemoveFontResourceExW: %w", callErr)
 	}
 	return nil
+}
+
+// gfriNumFonts asks GetFontResourceInfoW for the number of fonts the
+// loaded file contributed; it succeeds only if the file is loaded.
+const gfriNumFonts = 0
+
+// IsLoaded reports whether path is in the session's public font table.
+func (g *windowsGDI) IsLoaded(path string) (bool, error) {
+	if err := procGetFontResourceInfoW.Find(); err != nil {
+		return false, fmt.Errorf("GetFontResourceInfoW: %w", err)
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, fmt.Errorf("GetFontResourceInfoW utf16: %w", err)
+	}
+	var n uint32
+	size := uint32(unsafe.Sizeof(n))
+	r, _, _ := procGetFontResourceInfoW.Call(
+		uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&size)),
+		uintptr(unsafe.Pointer(&n)),
+		gfriNumFonts,
+	)
+	return r != 0, nil
 }
 
 // BroadcastFontChange posts WM_FONTCHANGE to HWND_BROADCAST. Uses

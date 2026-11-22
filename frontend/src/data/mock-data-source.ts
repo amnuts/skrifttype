@@ -2,6 +2,7 @@ import type { DataSource } from './data-source';
 import type {
   FontRecord, FontQuery, ActivationState, ActivationDiff, Collection, NewCollection,
   OpenTypeFeature, Range, ReportRequest, ReportData, Settings, LibraryEventHandlers, InstallResult, ConvertResult,
+  RestoreStatus,
 } from './types';
 import raw from '../mock/fonts.generated.json';
 import { SEED_COLLECTIONS } from '../mock/seed-collections';
@@ -88,6 +89,9 @@ export class MockDataSource implements DataSource {
   onLibraryEvents(_handlers: LibraryEventHandlers) { return () => {}; }
 
   onActivationProgress(): () => void { return () => {}; }
+  // The mock has nothing to restore at startup.
+  onActivationRestore(_handler: (s: RestoreStatus) => void): () => void { return () => {}; }
+  async restoreStatus(): Promise<RestoreStatus> { return delay({ running: false, done: 0, total: 0 }); }
   async getActiveSet(): Promise<ActivationState> { return delay({ sources: structuredClone(this.sources) }); }
   async activateManual(id: number) { const b = this.snapshot(); this.addSource([id], 'manual'); return delay(this.diff(b, this.snapshot())); }
   async deactivateManual(id: number) { const b = this.snapshot(); this.removeSource([id], 'manual'); return delay(this.diff(b, this.snapshot())); }

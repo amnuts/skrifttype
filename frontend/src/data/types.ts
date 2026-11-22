@@ -74,10 +74,17 @@ export type ReportType = 'specimen' | 'overview';
 export interface ReportRequest { type: ReportType; scope: 'all' | 'system' | 'active' | number; sampleText: string; }
 export interface ReportData { title: string; type: ReportType; sampleText: string; fonts: FontRecord[]; }
 
-/** Result of a backend rescan (library:changed event). */
-export interface ScanReport { scanned: number; skipped: number; errored: number; missing: number; error?: string; }
+/**
+ * Result of a backend rescan (library:changed event). changed is false when
+ * the rescan found nothing new; treat a missing value as changed.
+ */
+export interface ScanReport { scanned: number; skipped: number; errored: number; missing: number; changed?: boolean; error?: string; }
 
+/** Progress of a bulk activation, in font files. */
 export interface ActivationProgress { done: number; total: number }
+
+/** Background restore of the saved active set after startup, in font files. */
+export interface RestoreStatus { running: boolean; done: number; total: number }
 
 export interface LibraryEventHandlers {
   scanning?: (running: boolean) => void;

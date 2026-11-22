@@ -27,6 +27,7 @@ export type {
     InstallFailureDTO,
     InstallResultDTO,
     RangeDTO,
+    RestoreStatusDTO,
     ScanReportDTO,
     ScopeCountsDTO,
     WatchedRootDTO

@@ -39,9 +39,31 @@ type ActivationProgressDTO struct {
 	Total int `json:"total"`
 }
 
-// bulkChunk is how many families a bulk operation applies per step, so the
-// UI can follow along.
-const bulkChunk = 25
+// RestoreStatusDTO reports the launch restore, in font files.
+type RestoreStatusDTO struct {
+	Running bool `json:"running"`
+	Done    int  `json:"done"`
+	Total   int  `json:"total"`
+}
+
+func restoreDTO(st activation.RestoreStatus) RestoreStatusDTO {
+	return RestoreStatusDTO{Running: st.Running, Done: st.Done, Total: st.Total}
+}
+
+// RestoreReporter returns the callback main passes to Manager.Restore: it
+// forwards each status to the frontend as activation:restore.
+func RestoreReporter(emit Emitter) func(activation.RestoreStatus) {
+	if emit == nil {
+		return nil
+	}
+	return func(st activation.RestoreStatus) { emit(EventActivationRestore, restoreDTO(st)) }
+}
+
+// RestoreStatus returns the launch restore's progress. Events sent before
+// the frontend subscribed are lost, so it asks once on startup.
+func (s *ActivationService) RestoreStatus() RestoreStatusDTO {
+	return restoreDTO(s.mgr.RestoreStatus())
+}
 
 // NewActivationService wires the service.
 func NewActivationService(st *store.Store, cat *Catalog, mgr *activation.Manager, emit Emitter) *ActivationService {
@@ -127,75 +149,39 @@ func (s *ActivationService) ActivateAllAvailable() (ActivationDiffDTO, error) {
 	if err != nil {
 		return ActivationDiffDTO{}, err
 	}
-	var groups [][]int64 // one entry per family
+	var faces []int64
 	for _, fam := range idx.families {
-		var faces []int64
 		for _, st := range fam.dto.Styles {
 			if st.Activatable && st.Available {
 				faces = append(faces, st.ID)
 			}
 		}
-		if len(faces) > 0 {
-			groups = append(groups, faces)
-		}
 	}
-	return s.inChunks(ctx, groups, s.mgr.ActivateManual)
+	return s.bulk(ctx, faces, s.mgr.ActivateManual)
 }
 
 // DeactivateAll switches off every active font, whatever is holding it.
 func (s *ActivationService) DeactivateAll() (ActivationDiffDTO, error) {
 	ctx := context.Background()
+	// Including fonts outside the catalogue (e.g. in a disabled folder):
+	// they are switched off too.
 	ids, err := s.store.ListActiveFontIDs(ctx)
 	if err != nil {
 		return ActivationDiffDTO{}, err
 	}
-	idx, err := s.cat.index(ctx)
-	if err != nil {
-		return ActivationDiffDTO{}, err
-	}
-	byFamily := map[int64][]int64{}
-	var order []int64
-	for _, id := range ids {
-		fam, ok := idx.faceFam[id]
-		if !ok {
-			fam = -id // not in the catalogue (e.g. its folder is disabled): still switch it off
-		}
-		if _, seen := byFamily[fam]; !seen {
-			order = append(order, fam)
-		}
-		byFamily[fam] = append(byFamily[fam], id)
-	}
-	groups := make([][]int64, 0, len(order))
-	for _, fam := range order {
-		groups = append(groups, byFamily[fam])
-	}
-	return s.inChunks(ctx, groups, s.mgr.Deactivate)
+	return s.bulk(ctx, ids, s.mgr.Deactivate)
 }
 
-// inChunks applies fn to the font groups (one per family) a chunk at a
-// time, emitting progress in families after each, and returns the combined
-// diff.
-func (s *ActivationService) inChunks(ctx context.Context, groups [][]int64,
+// bulk applies fn to every font as one operation: the intent is written
+// in one transaction, then the fonts are loaded or unloaded in batches
+// while activation:progress reports how many font files are done.
+func (s *ActivationService) bulk(ctx context.Context, ids []int64,
 	fn func(context.Context, ...int64) (activation.Diff, error)) (ActivationDiffDTO, error) {
-	var all activation.Diff
-	s.emit(EventActivationProgress, ActivationProgressDTO{Done: 0, Total: len(groups)})
-	for start := 0; start < len(groups); start += bulkChunk {
-		end := min(start+bulkChunk, len(groups))
-		var ids []int64
-		for _, g := range groups[start:end] {
-			ids = append(ids, g...)
-		}
-		d, err := fn(ctx, ids...)
-		all.Loaded = append(all.Loaded, d.Loaded...)
-		all.Unloaded = append(all.Unloaded, d.Unloaded...)
-		all.NoOp = append(all.NoOp, d.NoOp...)
-		all.Failed = append(all.Failed, d.Failed...)
-		if err != nil {
-			return s.toDTO(ctx, all, err)
-		}
-		s.emit(EventActivationProgress, ActivationProgressDTO{Done: end, Total: len(groups)})
-	}
-	return s.toDTO(ctx, all, nil)
+	s.emit(EventActivationProgress, ActivationProgressDTO{Done: 0, Total: 0})
+	d, err := fn(activation.WithProgress(ctx, func(done, total int) {
+		s.emit(EventActivationProgress, ActivationProgressDTO{Done: done, Total: total})
+	}), ids...)
+	return s.toDTO(ctx, d, err)
 }
 
 // ActivateCollection switches a collection on.
@@ -240,3 +226,10 @@ func (s *ActivationService) toDTO(ctx context.Context, d activation.Diff, err er
 	}
 	return out, nil
 }
+
+// PrefKeepFontsOnQuit is the preference key ("true" / "false") for
+// leaving active fonts loaded when the app quits, so that quitting and
+// the next launch are instant instead of unloading and reloading each
+// font file (~200 ms apiece in Windows). Unset means on; only "false"
+// turns it off.
+const PrefKeepFontsOnQuit = "activation.keepFontsOnQuit"

@@ -128,7 +128,10 @@ func (s *Store) UpsertFont(ctx context.Context, f Font) (int64, error) {
 	ver := nullableString(f.VersionString)
 	pe := nullableString(f.ParseError)
 
-	if _, err := s.db.ExecContext(ctx, `
+	// RETURNING yields the row's id on both the insert and the
+	// ON CONFLICT update branch, so no read-back query is needed.
+	var id int64
+	if err := s.db.QueryRowContext(ctx, `
 INSERT INTO fonts (
     path, file_size, file_mtime, sha256,
     family, subfamily, full_name, postscript_name, format, face_index,
@@ -173,6 +176,7 @@ ON CONFLICT(path, face_index) DO UPDATE SET
     watched_root_id    = excluded.watched_root_id,
     last_seen_at       = excluded.last_seen_at,
     available          = excluded.available
+RETURNING id
 `,
 		f.Path, f.FileSize, f.FileMtime, sha,
 		f.Family, f.Subfamily, f.FullName, psn, f.Format, f.FaceIndex,
@@ -180,45 +184,147 @@ ON CONFLICT(path, face_index) DO UPDATE SET
 		des, fnd, lic, ver,
 		gsubJSON, gposJSON, axesJSON, rangesJSON, codepointsJSON,
 		pe, f.Source, wri, now, now, boolToInt(f.Available),
-	); err != nil {
+	).Scan(&id); err != nil {
 		return 0, fmt.Errorf("upsert font: %w", err)
-	}
-
-	// LastInsertId on UPSERT-via-ON-CONFLICT may not return the existing
-	// row's ID on an UPDATE branch in all SQLite versions. Always fetch
-	// by (path, face_index) to be safe.
-	id, err := s.fontIDByPathFace(ctx, f.Path, f.FaceIndex)
-	if err != nil {
-		return 0, fmt.Errorf("read back id: %w", err)
 	}
 	return id, nil
 }
 
-func (s *Store) fontIDByPathFace(ctx context.Context, path string, faceIndex int) (int64, error) {
-	var id int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM fonts WHERE path = ? AND face_index = ?`, path, faceIndex).Scan(&id)
-	return id, err
+// FileState is the part of a font row the scanner needs to decide
+// whether a file changed since it was catalogued.
+type FileState struct {
+	ID        int64
+	FileSize  int64
+	FileMtime int64
+	Source    FontSource
+	Available bool
+}
+
+// ListFileStatesByPath is a lean ListFontsByPath for the scanner's
+// unchanged-file check: it reads no JSON columns.
+func (s *Store) ListFileStatesByPath(ctx context.Context, path string) ([]FileState, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT id, file_size, file_mtime, source, available FROM fonts WHERE path = ? ORDER BY face_index`, path)
+	if err != nil {
+		return nil, fmt.Errorf("list file states: %w", err)
+	}
+	defer rows.Close()
+	var out []FileState
+	for rows.Next() {
+		var fs FileState
+		var avail int
+		if err := rows.Scan(&fs.ID, &fs.FileSize, &fs.FileMtime, &fs.Source, &avail); err != nil {
+			return nil, err
+		}
+		fs.Available = avail != 0
+		out = append(out, fs)
+	}
+	return out, rows.Err()
+}
+
+// ListAvailableFontIDs returns the IDs of available rows in one watched
+// root (rootID > 0) or, with rootID == 0, of available system-font rows.
+func (s *Store) ListAvailableFontIDs(ctx context.Context, rootID int64) ([]int64, error) {
+	q, args := `SELECT id FROM fonts WHERE available = 1 AND watched_root_id = ?`, []any{rootID}
+	if rootID == 0 {
+		q, args = `SELECT id FROM fonts WHERE available = 1 AND source IN (?, ?)`, []any{FontSourceSystemHKLM, FontSourceSystemHKCU}
+	}
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list available ids: %w", err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// FontFile is what serving a face to the webview needs.
+type FontFile struct {
+	Path      string
+	Format    string
+	FaceIndex int
+}
+
+// GetFontFile is a lean GetFontByID for the font file server.
+func (s *Store) GetFontFile(ctx context.Context, id int64) (FontFile, error) {
+	var f FontFile
+	err := s.rdb.QueryRowContext(ctx, `SELECT path, format, face_index FROM fonts WHERE id = ?`, id).
+		Scan(&f.Path, &f.Format, &f.FaceIndex)
+	return f, err
+}
+
+// ListCatalogFonts is ListFonts with no filter, minus the two columns
+// the catalogue never shows: unicode_codepoints (megabytes of JSON for a
+// large library; fetch it per face with ListCodepoints) and license_text.
+// Both come back empty.
+func (s *Store) ListCatalogFonts(ctx context.Context) ([]Font, error) {
+	cols := strings.Replace(fontSelectColumns(), "license_text,", "NULL,", 1)
+	cols = strings.Replace(cols, "unicode_codepoints,", "'[]',", 1)
+	rows, err := s.rdb.QueryContext(ctx, cols+" ORDER BY family, subfamily, id")
+	if err != nil {
+		return nil, fmt.Errorf("list catalog fonts: %w", err)
+	}
+	defer rows.Close()
+	var out []Font
+	for rows.Next() {
+		got, err := scanFont(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got)
+	}
+	return out, rows.Err()
+}
+
+// ListCodepoints returns the stored codepoint ranges of each given face.
+func (s *Store) ListCodepoints(ctx context.Context, ids []int64) (map[int64][]CodepointRange, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT id, unicode_codepoints FROM fonts WHERE id IN (SELECT value FROM json_each(?))`, idsJSON(ids))
+	if err != nil {
+		return nil, fmt.Errorf("list codepoints: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64][]CodepointRange, len(ids))
+	for rows.Next() {
+		var id int64
+		var js string
+		if err := rows.Scan(&id, &js); err != nil {
+			return nil, err
+		}
+		var rs []CodepointRange
+		if err := unmarshalJSON(js, &rs); err != nil {
+			return nil, fmt.Errorf("unicode_codepoints: %w", err)
+		}
+		out[id] = rs
+	}
+	return out, rows.Err()
 }
 
 // GetFontByID fetches a single font row by ID. Returns sql.ErrNoRows
 // (wrapped) if no row exists.
 func (s *Store) GetFontByID(ctx context.Context, id int64) (Font, error) {
-	row := s.db.QueryRowContext(ctx, fontSelectColumns()+` WHERE id = ?`, id)
+	row := s.rdb.QueryRowContext(ctx, fontSelectColumns()+` WHERE id = ?`, id)
 	return scanFont(row)
 }
 
 // GetFontByPathFace fetches a single face of a font file. Returns
 // sql.ErrNoRows (wrapped) if no row exists.
 func (s *Store) GetFontByPathFace(ctx context.Context, path string, faceIndex int) (Font, error) {
-	row := s.db.QueryRowContext(ctx, fontSelectColumns()+` WHERE path = ? AND face_index = ?`, path, faceIndex)
+	row := s.rdb.QueryRowContext(ctx, fontSelectColumns()+` WHERE path = ? AND face_index = ?`, path, faceIndex)
 	return scanFont(row)
 }
 
 // ListFontsByPath returns every face stored for a file path, ordered by
 // face_index. It returns an empty slice if the path is unknown.
 func (s *Store) ListFontsByPath(ctx context.Context, path string) ([]Font, error) {
-	rows, err := s.db.QueryContext(ctx, fontSelectColumns()+` WHERE path = ? ORDER BY face_index`, path)
+	rows, err := s.rdb.QueryContext(ctx, fontSelectColumns()+` WHERE path = ? ORDER BY face_index`, path)
 	if err != nil {
 		return nil, fmt.Errorf("list fonts by path: %w", err)
 	}
@@ -269,7 +375,7 @@ func (s *Store) ListFonts(ctx context.Context, f FontFilter) ([]Font, error) {
 		}
 	}
 
-	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	rows, err := s.rdb.QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list fonts: %w", err)
 	}
@@ -481,7 +587,7 @@ ORDER BY family, subfamily, id`
 		}
 	}
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search fonts: %w", err)
 	}

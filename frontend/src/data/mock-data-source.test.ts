@@ -51,6 +51,14 @@ describe('MockDataSource', () => {
   });
 });
 
+describe('MockDataSource restore', () => {
+  it('never has a startup restore running', async () => {
+    const ds = new MockDataSource();
+    expect(await ds.restoreStatus()).toEqual({ running: false, done: 0, total: 0 });
+    expect(typeof ds.onActivationRestore(() => {})).toBe('function');
+  });
+});
+
 describe('MockDataSource watched roots + preferences', () => {
   beforeEach(() => localStorage.clear());
 
